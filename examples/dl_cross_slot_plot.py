@@ -184,7 +184,7 @@ def outage_table(runs):
     return "\n".join(lines)
 
 
-def cdf_figure(runs, out):
+def cdf_figure(runs, out, name="dl-cross-slot-system-cdf.png", note=""):
     bw = next(iter(runs.values()))["bandwidth_hz"]
     fig, (a0, a1) = plt.subplots(1, 2, figsize=(10, 4.4))
     n_ue = 0
@@ -199,25 +199,25 @@ def cdf_figure(runs, out):
         a0.step(np.r_[0, t], np.r_[0, y], where="post", color=col, lw=1.8, label=n)
         a1.step(np.r_[1, np.maximum(t, 1)], np.r_[0, y], where="post", color=col,
                 lw=1.8, label=n)
-    a0.set_xlim(0, None)
+    a0.set_xlim(0, 1000)
     a0.set_ylim(0, 1)
     a0.set_xlabel("UE throughput (kbit/s)", color=TEXT, fontsize=9)
     a0.set_title("Full CDF", color=TEXT, fontsize=10)
     a1.set_xscale("log")
-    a1.set_xlim(1, 1000)
-    a1.set_ylim(0, 0.2)
+    a1.set_xlim(1, 300)
+    a1.set_ylim(0, 0.4)
     a1.set_xlabel("UE throughput (kbit/s), log scale (UEs below 1 kbit/s at 1)",
                   color=TEXT, fontsize=9)
-    a1.set_title("Cell-edge tail (lowest 20 %)", color=TEXT, fontsize=10)
+    a1.set_title("Cell-edge tail (lowest 40 %)", color=TEXT, fontsize=10)
     for ax in (a0, a1):
         ax.set_ylabel("CDF", color=TEXT, fontsize=9)
         style(ax)
     a0.legend(frameon=False, fontsize=8, loc="lower right")
     r0 = next(iter(runs.values()))
     fig.suptitle(f"Downlink throughput of the UEs in coverage mode ({r0['drops']} drops, "
-                 f"about {n_ue} UEs per scheme)", color=TEXT, fontsize=10)
+                 f"about {n_ue} UEs per scheme){note}", color=TEXT, fontsize=10)
     fig.tight_layout()
-    fig.savefig(os.path.join(out, "dl-cross-slot-system-cdf.png"), dpi=150)
+    fig.savefig(os.path.join(out, name), dpi=150)
 
 
 def main():
@@ -225,6 +225,8 @@ def main():
     ap.add_argument("--lls", default="results/dl_cross_slot")
     ap.add_argument("--system", default="results/dl_cross_slot/system")
     ap.add_argument("--out", default="docs")
+    ap.add_argument("--cdf-name", default="dl-cross-slot-system-cdf.png")
+    ap.add_argument("--cdf-note", default="")
     a = ap.parse_args()
     bler_figure(a.lls, a.out)
     print(rate_table(a.lls))
@@ -247,7 +249,7 @@ def main():
                 for k, f in stats.items():
                     lo, hi = bootstrap_gain(runs, n, f)
                     print(f"{n:24s} {k}: 90 % interval of the change {lo:+.1f} .. {hi:+.1f}")
-        cdf_figure(runs, a.out)
+        cdf_figure(runs, a.out, a.cdf_name, a.cdf_note)
         r = next(iter(runs.values()))
         print("coverage share", np.mean(r["coverage_ue"]))
 

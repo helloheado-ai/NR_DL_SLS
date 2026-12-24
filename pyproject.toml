@@ -17,7 +17,10 @@ dependencies = [
 
 [project.optional-dependencies]
 plot = ["matplotlib>=3.6"]
-test = ["pytest>=7", "scipy>=1.10"]
+test = ["pytest>=7", "scipy>=1.10", "numba>=0.58"]
+# link-level add-on (nrsls.lls): scipy for sparse H / Bessel J0, numba for
+# the compiled LDPC decoder (a numpy fallback runs without it, slowly)
+lls = ["scipy>=1.10", "numba>=0.58"]
 # re-extracting the TR 37.910 Annex A reference curves
 refs = ["pymupdf>=1.24", "openpyxl>=3.1"]
 # building and executing the guided-tour notebook
@@ -25,6 +28,9 @@ notebook = ["matplotlib>=3.7", "nbformat>=5", "nbconvert>=7", "ipykernel>=6"]
 
 [tool.setuptools.packages.find]
 include = ["nrsls*"]
+
+[tool.setuptools.package-data]
+"nrsls.lls" = ["data/*.csv", "data/*.json", "data/README.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

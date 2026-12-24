@@ -48,6 +48,7 @@ bandwidth)), first-transmission BLER, rank and MCS statistics.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Optional
 
 import numpy as np
 
@@ -190,6 +191,17 @@ class FullBufferConfig:
     # well above the number of UTs active at once) and starts it with fresh
     # OLLA and an aperiodic CSI report
     ftp1_rate_per_cell: float = 0.0
+    # coverage mode (engine/coverage.py, SU full buffer): a UT reporting rank
+    # 1 whose predicted SINR on a new grant is below coverage_sinr_db
+    # receives one TB with this link-level scheme of
+    # lls/cross_slot_pdsch.py (one slot, PDSCH repetition over two slots, or
+    # one TB across two slots); None: off
+    coverage_scheme: Optional[str] = None
+    coverage_sinr_db: float = -3.0
+    coverage_ce_weight: Optional[float] = None    # None: coverage.CE_WEIGHT
+    # TB scaling factors S the coverage link adaptation may use below MCS 0's
+    # TBS (TS 38.214 5.1.3.2); (1.0,): none
+    coverage_tb_scaling: tuple = (1.0,)
 
 
 # maximum codewords per transmission.  Up to rank 4 the three splits are
@@ -246,6 +258,15 @@ class FullBufferResult:
     # model 1: arrivals that found no idle UT in the pool (queued behind one)
     mean_active_ues: float = 0.0
     arrivals_blocked: int = 0
+    # coverage mode: UTs that used it, its first transmissions, their
+    # first-transmission BLER, TBs lost after harq_max_tx transmissions per
+    # first transmission, mean TBS and RBs of a coverage grant
+    coverage_ue: np.ndarray = field(default_factory=lambda: np.zeros(0, bool))
+    coverage_tx: int = 0
+    coverage_bler_first: float = 0.0
+    coverage_residual: float = 0.0
+    coverage_mean_tbs: float = 0.0
+    coverage_mean_rbs: float = 0.0
 
 
 def _links(d, k):
@@ -583,6 +604,22 @@ def run_full_buffer_drop(cfg: ScenarioConfig, fb: FullBufferConfig, rng
                         max_codewords=max_cw, sic=sic, cw_mapping=fb.cw_mapping,
                         ri_sic_propagation=fb.ri_sic_propagation,
                         evm_percent=fb.evm_percent)
+    cov = None
+    if fb.coverage_scheme:
+        if fb.mu_mimo or max_cw > 1 or ftp or fb.harq_mode != "sync" or fb.ideal_la:
+            raise ValueError("coverage mode needs SU-MIMO, one codeword, full buffer, "
+                             "synchronous HARQ and OLLA")
+        from .coverage import CE_WEIGHT, MCS_TABLE as cov_mcs_table, CoverageLink
+        cov = CoverageLink(fb.coverage_scheme, n_u, scs, cfg.carrier_freq_hz,
+                           fb.target_bler, fb.coverage_ce_weight or CE_WEIGHT,
+                           fb.coverage_tb_scaling)
+        la_cov = LinkAdaptation(n_ue, cov_mcs_table, fb.target_bler, n_re,
+                                fb.olla_step_db, **fast)
+    speed_kmh = speed * 3.6
+    cont = []                                             # coverage TBs: next slot
+    cov_ue = np.zeros(n_ue, bool)
+    cov_first = cov_nack = cov_lost = 0
+    cov_tbs, cov_rbs = [], []
     pending = [[] for _ in range(n_ue)]                   # (avail, report, sinr_sb)
     current = [None] * n_ue
     pf_avg = np.full(n_ue, 1.0)
@@ -667,13 +704,30 @@ def run_full_buffer_drop(cfg: ScenarioConfig, fb: FullBufferConfig, rng
         txs = []
         due = [tb for tb in harq if tb["due"] <= slot]
         harq = [tb for tb in harq if tb["due"] > slot]
+        cont_now, cont = cont, []
         for c in range(lay.n_cells):
             free = np.ones(n_rbg, bool)
             busy = set()
             forced = [[] for _ in range(n_rbg)]      # MU: co-scheduled retx
+            for tb in cont_now:               # coverage TBs in their next slot
+                if tb["cell"] == c:
+                    free[tb["rbgs"]] = False
+                    busy.add(tb["ue"])
+                    txs.append(tb)
             for unit in harq_units([t for t in due if t["cell"] == c]):
                 tb = unit[0]                  # all TBs of a unit share RBGs, rank, w
                 rb = tb["rbgs"]
+                if tb.get("cov"):             # the whole scheme again, same RBGs
+                    if free[rb].all():
+                        free[rb] = False
+                        busy.add(tb["ue"])
+                        txs.append(tb)
+                        if slot >= fb.warmup_slots:
+                            diag["retx_rbg"] += len(rb)
+                    else:
+                        tb["due"] = slot + 1
+                        harq.append(tb)
+                    continue
                 if fb.harq_mode == "async":
                     cur = current[tb["ue"]]
                     rb = _async_rbgs(unit, free, cur, rbg_sig)
@@ -759,6 +813,23 @@ def run_full_buffer_drop(cfg: ScenarioConfig, fb: FullBufferConfig, rng
                     if rbgs.size == 0:
                         continue
                     rep, sinr_sb = current[u][:2]
+                    if cov is not None and rep.rank == 1:
+                        lin = 10 ** (np.asarray(sinr_sb[rbgs]) / 10)
+                        pred_db = 10 * np.log10(max(2 ** np.mean(np.log2(1 + lin)) - 1,
+                                                    1e-9))
+                        if pred_db < fb.coverage_sinr_db:
+                            m_rb = int(rb_per_rbg[rbgs].sum())
+                            mcs, scale = cov.select(10 ** ((pred_db - la_cov.offset[u]) / 10),
+                                                    m_rb, speed_kmh[u])
+                            tb = cov.new_tb(mcs, m_rb, scale)
+                            tb.update(ue=u, cell=c, rbgs=rbgs, rank=1, w=rep.w,
+                                      w_per_f=rep.w_per_f, ntx=0, due=slot)
+                            txs.append(tb)
+                            cov_ue[u] = True
+                            if slot >= fb.warmup_slots:
+                                cov_tbs.append(tb["bits"])
+                                cov_rbs.append(m_rb)
+                            continue
                     txs += new_txs(la, u, c, rep, sinr_sb, rbgs, rb_per_rbg,
                                    n_re, fb.mcs_table, slot, n_tx)
                     n_tx += 1
@@ -837,7 +908,9 @@ def run_full_buffer_drop(cfg: ScenarioConfig, fb: FullBufferConfig, rng
                 r_cov += gi @ np.conj(np.swapaxes(gi, -1, -2))
         else:
             gi = h[:, 1:] @ w_cell[cells[:, 1:]]           # (U, K, F, Ua, 4)
-            x = np.moveaxis(gi, 1, 3).reshape(n_ue, n_f, n_u, -1)   # (U, F, Ua, 4K)
+            # complex128: a strong low-rank interferer next to unit noise loses
+            # positive definiteness in single precision
+            x = np.moveaxis(gi, 1, 3).reshape(n_ue, n_f, n_u, -1).astype(np.complex128)
             r_cov = (x @ np.conj(np.swapaxes(x, -1, -2))
                      + white_cov(rest)[:, None])
         if not ftp:
@@ -854,7 +927,21 @@ def run_full_buffer_drop(cfg: ScenarioConfig, fb: FullBufferConfig, rng
             fm = rbg_mask[tb["rbgs"]].any(axis=0)
             first = tb["ntx"] == 0
             sinr = None
-            if "tx" in tb and sic:
+            if tb.get("cov"):
+                s = mmse_sinr(hw[u, fm] @ tb_precoder(tb, fm, rbg_f))[:, 0]
+                if fb.evm_percent > 0:
+                    s = evm_limited(s, fb.evm_percent)
+                cov.add_part(tb, np.maximum(s, 0.0), nrb_f[fm], speed_kmh[u])
+                if tb["part"] < cov.n_slots:
+                    cont.append(tb)           # decoded after its last slot
+                    continue
+                ok = bool(rng.random() > cov.finish(tb))
+                propagated = False
+                if slot >= fb.warmup_slots:
+                    cov_first += first
+                    cov_nack += first and not ok
+                    cov_lost += (not ok) and tb["ntx"] >= fb.harq_max_tx
+            elif "tx" in tb and sic:
                 # codewords in index order (their TBs are listed in that
                 # order); the layers of those that decoded are cancelled
                 if tb["tx"] not in tx_sic:
@@ -876,7 +963,7 @@ def run_full_buffer_drop(cfg: ScenarioConfig, fb: FullBufferConfig, rng
                 if first and tb.get("mu") and slot >= fb.warmup_slots:
                     act = 10 * np.log10(max(2 ** np.mean(np.log2(1 + sinr)) - 1, 1e-6))
                     diag["err"].append(tb["est_db"] - act)
-            if fb.evm_percent > 0:
+            if fb.evm_percent > 0 and not tb.get("cov"):
                 if sinr is None:
                     sinr = mmse_sinr(hw[u, fm] @ tb_precoder(tb, fm, rbg_f))
                 sinr = evm_limited(sinr, fb.evm_percent)
@@ -894,9 +981,10 @@ def run_full_buffer_drop(cfg: ScenarioConfig, fb: FullBufferConfig, rng
                                            fb.evm_percent)
                 ideal_mcs(tb, plan, nrb_f[fm], rb_per_rbg, n_re, fb.mcs_table,
                           fb.target_bler)
-            propagated = ("tx" in tb and sic
-                          and len(tx_sic[tb["tx"]][1]) < len(tx_sic[tb["tx"]][2]))
-            ok = decode_tb(tb, hw[u], fm, rbg_f, nrb_f, rng, sinr)
+            if not tb.get("cov"):
+                propagated = ("tx" in tb and sic
+                              and len(tx_sic[tb["tx"]][1]) < len(tx_sic[tb["tx"]][2]))
+                ok = decode_tb(tb, hw[u], fm, rbg_f, nrb_f, rng, sinr)
             if "tx" in tb and sic:
                 tx_sic[tb["tx"]][2].extend(tb["layers"])
                 if ok:
@@ -904,7 +992,8 @@ def run_full_buffer_drop(cfg: ScenarioConfig, fb: FullBufferConfig, rng
             if first:
                 cw = tb.get("cw", 0)
                 if not (propagated and fb.olla_sic_conditional):
-                    (la_mu if tb.get("mu") else la).update(u, ok, cw=cw, tx_rank=tb["rank"])
+                    loop = la_cov if tb.get("cov") else la_mu if tb.get("mu") else la
+                    loop.update(u, ok, cw=cw, tx_rank=tb["rank"])
                 if slot >= fb.warmup_slots:
                     n_mu_first += int(bool(tb.get("mu")))
                 pf_avg[u] += tb.get("payload", tb["bits"]) / fb.pf_window_slots
@@ -916,7 +1005,8 @@ def run_full_buffer_drop(cfg: ScenarioConfig, fb: FullBufferConfig, rng
                     if tb.get("lead", True):      # once per new transmission
                         rank_log.append(tb["rank"])
                         ncw_log.append(len(tb.get("groups", (0,))))
-                    mcs_log.append(tb["info"].index)
+                    if not tb.get("cov"):     # MCS table 3 indices apart
+                        mcs_log.append(tb["info"].index)
                     qm_count[tb["info"].modulation_order] += 1
             if ok:
                 if slot >= fb.warmup_slots:
@@ -1000,7 +1090,12 @@ def run_full_buffer_drop(cfg: ScenarioConfig, fb: FullBufferConfig, rng
         file_arrival_open_s=np.array([t for _, _, t in still]) if ftp else np.zeros(0),
         mean_active_ues=(n_with_data / max(fb.n_slots - fb.warmup_slots, 1) / lay.n_cells
                          if ftp else 0.0),
-        arrivals_blocked=n_blocked if ftp else 0)
+        arrivals_blocked=n_blocked if ftp else 0,
+        coverage_ue=cov_ue, coverage_tx=cov_first,
+        coverage_bler_first=cov_nack / max(cov_first, 1),
+        coverage_residual=cov_lost / max(cov_first, 1),
+        coverage_mean_tbs=float(np.mean(cov_tbs)) if cov_tbs else 0.0,
+        coverage_mean_rbs=float(np.mean(cov_rbs)) if cov_rbs else 0.0)
 
 
 def _fb_worker(args):
@@ -1021,6 +1116,24 @@ def aggregate_drops(res: list) -> dict:
     """KPIs of several ``FullBufferResult`` drops: cell SE and per-drop
     means averaged, UT SE samples pooled for the percentiles."""
     ue_se = np.concatenate([r.ue_se for r in res])
+    out = _aggregate(res, ue_se)
+    cu = np.concatenate([r.coverage_ue for r in res])
+    if cu.size == ue_se.size and cu.any():
+        n_tx = sum(r.coverage_tx for r in res)
+        w = [r.coverage_tx / max(n_tx, 1) for r in res]
+        out.update(
+            coverage_ue_share=float(cu.mean()),
+            coverage_ue_se_mean=float(ue_se[cu].mean()),
+            coverage_ue_se_p5=float(np.percentile(ue_se[cu], 5)),
+            coverage_ue_se_p50=float(np.percentile(ue_se[cu], 50)),
+            coverage_bler_first=float(np.dot(w, [r.coverage_bler_first for r in res])),
+            coverage_residual=float(np.dot(w, [r.coverage_residual for r in res])),
+            coverage_mean_tbs=float(np.dot(w, [r.coverage_mean_tbs for r in res])),
+            coverage_mean_rbs=float(np.dot(w, [r.coverage_mean_rbs for r in res])))
+    return out
+
+
+def _aggregate(res: list, ue_se: np.ndarray) -> dict:
     return {
         "drops": res,
         "ue_se": ue_se,
